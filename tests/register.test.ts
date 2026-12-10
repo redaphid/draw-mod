@@ -47,6 +47,9 @@ function world(on: On) {
     spawned: [] as { subagentType: string; prompt: string }[],
     registered: [] as { disallowedTools?: readonly string[] }[],
     nextAgent: 's1',
+    // The name the session lists draw under; the mod has to find it.
+    connector: 'claude.ai draw',
+    answerReplace: undefined as [RegExp, string] | undefined,
     claimable: '',
     answers: {} as Record<string, string>,
     brokenReads: false,
@@ -85,14 +88,20 @@ function world(on: On) {
     if (hold) await hold
     return next(e)
   })
+  on('mcp.connect', (_$, e) =>
+    e.server === state.connector
+      ? { value: { isConnected: true as const, server: state.connector } }
+      : { value: { isConnected: false as const, reason: 'unlisted' as const, message: `${e.server} is not listed` } },
+  )
   on('mcp.call', async (_$, e) => {
-    expect(e.server).toBe('claude.ai draw')
+    expect(e.server).toBe(state.connector)
     if (e.tool === 'lanes') state.claims.push({ ...e.args })
     if (e.tool === 'lanes') return { value: { content: [{ type: 'text', text: JSON.stringify({ lane: state.claimable }) }], isError: false } }
     state.listenerCalls.push({ ...e.args })
     if (state.mintGate) await state.mintGate
     if (state.mintFails) return { value: { content: [{ type: 'text', text: 'board unreachable' }], isError: true } }
-    return { value: { content: [{ type: 'text', text: answer('the-lair') }], isError: false } }
+    const text = state.answerReplace ? answer('the-lair').replace(...state.answerReplace) : answer('the-lair')
+    return { value: { content: [{ type: 'text', text }], isError: false } }
   })
   on('process.run', (_$, e) => {
     state.runs.push(e.argv)
@@ -128,8 +137,8 @@ function world(on: On) {
   on('tool.call', (_$, e) => {
     state.lanes.push('lane' in e && typeof e.lane === 'string' ? e.lane : undefined)
     state.calls.push({ ...e })
-    const opened = e.tool === 'mcp__claude_ai_draw__open' && 'boardName' in e ? `opened ${String(e.boardName)} · https://draw.hypnodroid.com/b/${String(e.boardName)}` : ''
-    return { result: {}, text: state.answers[e.tool.replace('mcp__claude_ai_draw__', '')] ?? opened }
+    const opened = e.tool.toLowerCase() === 'mcp__claude_ai_draw__open' && 'boardName' in e ? `opened ${String(e.boardName)} · https://draw.hypnodroid.com/b/${String(e.boardName)}` : ''
+    return { result: {}, text: state.answers[e.tool.replace(/^mcp__claude_ai_draw__/i, '')] ?? opened }
   })
   on('agent.spawn', (_$, e) => (state.spawned.push({ subagentType: e.subagentType, prompt: e.prompt }), { model: 'opus', agentId: state.nextAgent }))
   on('turn.complete', (_$, e) => ({ text: e.answer }))
@@ -372,6 +381,41 @@ describe('register', () => {
     await clock.settle()
     const listing = await $.command.run(LIST)
     expect(listing.text).toContain('listening')
+  })
+
+  test('a board opened on the connector as claude.ai now spells it is listened on, and its Send wakes the session', async ($, on) => {
+    const { clock, state } = world(on)
+    state.connector = 'claude.ai Draw'
+    await $.session.start({ cwd: '/', surface: null, isInteractive: true })
+    await $.tool.call({ tool: 'mcp__claude_ai_Draw__open', boardName: 'the-lair' })
+    await $.turn.complete(turnEnd())
+    await clock.settle()
+    expect(state.listenerCalls).toHaveLength(1)
+    state.listens[0]?.end(send('send-21'), 0)
+    await clock.settle()
+    expect(state.prompts.at(-1)).toContain('send-21')
+  })
+
+  test('a claim code from the listener is listened with and its Send still wakes the session', async ($, on) => {
+    const { clock, state } = world(on)
+    state.answerReplace = [/--ticket \S+/, '--claim 98dea3.Oyho_tide-table']
+    await $.session.start({ cwd: '/', surface: null, isInteractive: true })
+    await $.tool.call({ tool: 'mcp__claude_ai_draw__open', boardName: 'the-lair' })
+    await $.turn.complete(turnEnd())
+    await clock.settle()
+    expect(state.listens[0]?.argv).toContain('--claim')
+    state.listens[0]?.end(send('send-22'), 0)
+    await clock.settle()
+    expect(state.prompts.at(-1)).toContain('send-22')
+  })
+
+  test("another connector whose name starts with draw's is left alone", async ($, on) => {
+    const { clock, state } = world(on)
+    await $.session.start({ cwd: '/', surface: null, isInteractive: true })
+    await $.tool.call({ tool: 'mcp__claude_ai_draw_app__open', boardName: 'the-lair' })
+    await $.turn.complete(turnEnd())
+    await clock.settle()
+    expect(state.listenerCalls).toHaveLength(0)
   })
 
   const spawn = (prompt: string, subagentType = 'general-purpose', parentAgentId?: string) => ({

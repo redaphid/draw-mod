@@ -17,12 +17,22 @@ export type Ticket = {
   principal?: string
   // The watcher the ticket listens as, `<principal>/<agent>`: its agent part is a handle other agents may name it by.
   watcher?: string
+  // The ticket, or with `claim`, the one-time code the script trades for it and keeps under kept().
   ticket: string
+  claim?: boolean
 }
 
 export type Send = { sent: string; board?: string; by?: string; to?: string | null; note?: string | null; scope?: string; mine?: boolean }
 
 export const toolPrefix = (server: string) => `mcp__${server.replace(/[^\w-]/g, '_')}__`
+
+// claude.ai has listed the connector as "claude.ai draw" and, since, as "claude.ai Draw"; the name is the user's to
+// spell, so the mod asks for each in turn and knows a draw tool by its prefix in any case.
+export const SERVERS = ['claude.ai Draw', 'claude.ai draw'] as const
+const DRAW_PREFIX = toolPrefix('claude.ai draw').toLowerCase()
+
+// The bare tool name of a draw call (`open`), or undefined for any other tool, `claude.ai draw app`'s included.
+export const drawTool = (tool: string) => (tool.toLowerCase().startsWith(DRAW_PREFIX) ? tool.slice(DRAW_PREFIX.length) : undefined)
 
 export const laneHandles = (text: string) => [...new Set(text.match(LANE_HANDLE) ?? [])]
 
@@ -82,9 +92,12 @@ export function parseTicket(text: string, home: string): Ticket | undefined {
   const run = field(lines, 'run')
   if (!script || !sha256 || !path || !run) return undefined
   const board = flag(run, 'board')
-  const ticket = flag(run, 'ticket')
+  const passed = flag(run, 'ticket')
+  // Draw now hands out a claim code instead of the ticket; its watcher is known once the script has claimed it.
+  const claim = passed ? undefined : flag(run, 'claim')
+  const ticket = passed ?? claim
   if (!board || !ticket) return undefined
-  const claims = payloadOf(ticket)
+  const claims = passed ? payloadOf(passed) : undefined
   const principal = claims?.p
   const watcher = claims?.w
   return {
@@ -96,6 +109,22 @@ export function parseTicket(text: string, home: string): Ticket | undefined {
     ...(typeof principal === 'string' ? { principal } : {}),
     ...(typeof watcher === 'string' ? { watcher } : {}),
     ticket,
+    ...(claim ? { claim: true } : {}),
+  }
+}
+
+// Where the listen script keeps the ticket a claim opened: ~/.cache/draw/tickets/<first 32 hex of the claim's sha256>.
+export const keptTicketPath = (home: string, claimDigest: string) => `${home}/.cache/draw/tickets/${claimDigest.slice(0, 32)}`
+
+// The claimed ticket's principal and watcher, read from the ticket the script kept.
+export function withKeptTicket(ticket: Ticket, kept: string): Ticket {
+  const claims = payloadOf(kept.trim())
+  const principal = claims?.p
+  const watcher = claims?.w
+  return {
+    ...ticket,
+    ...(typeof principal === 'string' ? { principal } : {}),
+    ...(typeof watcher === 'string' ? { watcher } : {}),
   }
 }
 
@@ -106,7 +135,7 @@ export function listenArgv(ticket: Ticket, ack?: string) {
     '--board',
     ticket.board,
     '--listen',
-    '--ticket',
+    ticket.claim ? '--claim' : '--ticket',
     ticket.ticket,
     ...(ack ? ['--ack', ack] : []),
   ]
