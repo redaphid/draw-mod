@@ -470,6 +470,16 @@ describe('register', () => {
     expect(state.registered[0]?.disallowedTools).toContain('mcp__claude_ai_draw__open')
   })
 
+  // draw refuses a lane agent's edits until it has drawn its own face, and only `name` draws one for a lane.
+  test('a scoped subagent and every lane worker are told to draw their face with name before anything else', async ($, on) => {
+    const { state } = world(on)
+    state.agents = ['s1']
+    await $.session.start({ cwd: '/', surface: null, isInteractive: true })
+    await $.agent.spawn(spawn(`Review PR 9. Lane handle: ${handle('the-lair', 'scope', 1)}`))
+    expect(state.spawned[0]?.prompt).toMatch(/Before anything else, call `name` with .*`avatar`/)
+    expect(String((state.registered[0] as { prompt?: string } | undefined)?.prompt)).toMatch(/Your first call is `name` with .*`avatar`/)
+  })
+
   test("a scoped subagent's calls carry its own lane, even over one it passes, and whole-board tools are refused", async ($, on) => {
     const { state } = world(on)
     state.agents = ['s1']

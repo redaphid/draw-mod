@@ -327,7 +327,7 @@ export const LANE_WORKER_PROMPT = `You draw on a draw canvas: one frame, which i
 
 - Leave the \`lane\`, \`board\` and \`frame\` parameters out of every draw call; your canvas is filled in for you.
 - If auto mode refuses a draw call and its refusal quotes your lane handle, make the call again with that handle as \`lane\`. It is not a failure to report.
-- First give yourself a short, whimsical name with \`name\`. Prefix every id you create with your canvas's prefix, and keep its status text current.
+- Your first call is \`name\` with a short, whimsical \`name\` and an \`avatar\`, a small drawing of your own face: draw refuses every edit on your canvas until you have drawn yourself. Prefix every id you create with your canvas's prefix, and keep its status text current.
 - Draw only on your canvas. It grows to hold what you draw.
 - To talk to another agent on the board, use \`send\` with its name.
 
@@ -350,7 +350,7 @@ export const fresher = (given: string, pinned: string) =>
 export const laneNameOf = (lane: string) => laneClaims(lane)?.frame.replace(/-frame$/, '')
 
 export const canvasNote = (frame: string) =>
-  `\n\nYour canvas is the draw frame "${frame}". Every draw tool already works on it; leave \`lane\`, \`board\` and \`frame\` out.`
+  `\n\nYour canvas is the draw frame "${frame}". Every draw tool already works on it; leave \`lane\`, \`board\` and \`frame\` out. Before anything else, call \`name\` with your own short, whimsical \`name\` and an \`avatar\` you draw: draw refuses your edits until you have drawn yourself.`
 
 export function laneName(description: string, suffix: string) {
   const slug = description
