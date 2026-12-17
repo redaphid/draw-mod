@@ -128,6 +128,60 @@ export function withKeptTicket(ticket: Ticket, kept: string): Ticket {
   }
 }
 
+// Lane handles, tickets and claim codes: a long token, or the word after --claim or --ticket whatever its length.
+export const redactTokens = (text: string) =>
+  text.replace(/[\w-]{32,}(?:\.[\w-]+)*/g, '[token]').replace(/(--(?:claim|ticket)(?:=|\s+))'?[\w.-]+'?/g, '$1[token]')
+
+// What a listener answer lacks to be a ticket, naming only line and flag names, never their values.
+export function ticketGap(text: string) {
+  const lines = text.split('\n')
+  const absent = ['script', 'sha256', 'path', 'run'].filter(name => !field(lines, name))
+  if (absent.length) return `no ${absent.join(', ')} line`
+  const run = field(lines, 'run') ?? ''
+  if (!flag(run, 'board')) return 'run line has no board'
+  if (!/(?:^|\s)--listen(?=\s|$)/.test(run)) return 'run line has no listen flag'
+  const credentials = run.match(/(?:^|\s)--(?:claim|ticket)(?=[=\s]|$)/g)?.length ?? 0
+  if (credentials !== 1) return `run line has ${credentials} claim or ticket flags`
+  if (!flag(run, 'claim') && !flag(run, 'ticket')) return 'run line has a claim or ticket with no value'
+}
+
+// Under $HOME. One JSON line per listener answer that was refused or held no ticket, secrets redacted.
+export const LISTENER_ERRORS = '.cache/draw/listener-errors.jsonl'
+// Under $HOME. The diagnostics already filed through feedback, one key per line.
+export const LISTENER_REPORTED = '.cache/draw/listener-errors.reported'
+
+type ListenerDiagnostic = ReturnType<typeof listenerDiagnostic>
+
+export function listenerDiagnostic(d: { version: string; board?: string; lane: boolean; ack: boolean; isError: boolean; text: string; at: Date }) {
+  const lines = d.text.split('\n').filter(line => line.trim())
+  return {
+    at: d.at.toISOString(),
+    version: d.version,
+    board: d.board,
+    lane: d.lane,
+    ack: d.ack,
+    isError: d.isError,
+    gap: d.isError ? undefined : ticketGap(d.text),
+    lines: lines.length,
+    keys: lines.slice(0, 20).map(line => redactTokens(line.split(/\s/)[0] ?? '').slice(0, 24)),
+    head: lines.slice(0, 3).map(line => redactTokens(line).slice(0, 300)),
+  }
+}
+
+// One feedback report per shape of failure, plugin version and day, so a retry loop files it once.
+export const diagnosticKey = (d: ListenerDiagnostic) =>
+  [d.at.slice(0, 10), d.version, d.lane, d.ack, d.isError, d.gap ?? '', d.keys.join(' ')].join('|')
+
+export const diagnosticReport = (d: ListenerDiagnostic) =>
+  [
+    `draw plugin ${d.version}: the listener tool ${d.isError ? 'refused' : `answered with no ticket (${d.gap ?? 'unknown'})`}`,
+    `for a ${d.lane ? 'lane' : 'main'} listen${d.ack ? ' with ack' : ''}. Lines: ${d.lines}; line keys: ${d.keys.join(' ')}`,
+    'First lines, redacted:',
+    ...d.head,
+  ]
+    .join('\n')
+    .slice(0, 4000)
+
 export function listenArgv(ticket: Ticket, ack?: string) {
   return [
     'node',
@@ -221,13 +275,32 @@ export function afterDelivery(listeners: Listener[], key: string, send: Send, ow
   })
 }
 
+// The words the status line and /draw show for a listener. A listener with no error waits for its agent's turn to end,
+// since the next listen starts then, so it reads as working rather than down; an agent that died mid-turn also does.
+const STATES = ['listening', 'working', 'retrying', 'failing'] as const
+type State = (typeof STATES)[number]
+
+const MEANING: Record<State, string> = {
+  listening: 'a Send here wakes its agent at once',
+  working: "listens again when its agent's turn ends; Sends wait on the board until then",
+  retrying: 'its last listen failed and it tries again shortly',
+  failing: 'listening keeps failing; it still tries again every minute',
+}
+
+export const stateOf = (l: Listener): State =>
+  l.status === 'listening' ? 'listening' : l.status === 'failing' ? 'failing' : l.error ? 'retrying' : 'working'
+
+export const tally = (states: readonly State[]) =>
+  STATES.map(state => ({ state, count: states.filter(s => s === state).length })).filter(t => t.count > 0)
+
 export function describe(listeners: Listener[]) {
   if (listeners.length === 0) return 'The draw plugin is not listening on any board yet.'
   return listeners
     .map(l => {
       const who = l.lane ? `lane ${l.frame} (agent ${l.owner ?? 'main'})` : 'main session'
-      const error = l.error ? `: ${l.error}` : ''
-      return `${l.board ?? '(board not known yet)'} · ${who} · ${l.status}${error}`
+      const state = stateOf(l)
+      const error = l.error ? ` (${l.error})` : ''
+      return `${l.board ?? '(board not known yet)'} · ${who} · ${state}: ${MEANING[state]}${error}`
     })
     .join('\n')
 }

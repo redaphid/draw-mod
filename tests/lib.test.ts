@@ -27,6 +27,12 @@ import {
   upgrade,
   unaddressed,
   nameForms,
+  diagnosticKey,
+  listenerDiagnostic,
+  redactTokens,
+  stateOf,
+  tally,
+  ticketGap,
 } from '../hooks/lib'
 
 const LANE =
@@ -379,5 +385,61 @@ describe('unaddressed chat', () => {
   test('a chat note in any wording the mod does not know wakes the agent', () => {
     const note = `chat on frame talk from Stopwatch Heron:\nstatus\n\nAn agent said this. Reply with say if it asks you something.`
     expect(unaddressed({ sent: 'send-9', scope: 'chat', note }, [])).toBe(false)
+  })
+})
+
+
+
+describe('listener states', () => {
+  test('a waiting listener is working unless it carries an error, and only a failing one is failing', () => {
+    const listeners: Listener[] = [
+      { key: 'main', status: 'listening' },
+      { key: 'the-lair/claude/a', status: 'waiting' },
+      { key: 'the-lair/claude/b', status: 'waiting' },
+      { key: 'the-lair/claude/c', status: 'waiting', error: 'listener exited 1' },
+      { key: 'the-lair/claude/d', status: 'failing', error: 'ticket expired' },
+    ]
+    expect(tally(listeners.map(stateOf))).toEqual([
+      { state: 'listening', count: 1 },
+      { state: 'working', count: 2 },
+      { state: 'retrying', count: 1 },
+      { state: 'failing', count: 1 },
+    ])
+  })
+})
+
+describe('listener diagnostics', () => {
+  const CLAIMED = LISTENER_ANSWER.replace(/--ticket \S+/, '--claim 98dea3.Oyho_tide-table')
+
+  test('a gap names the missing line or flag, and a ticket or claim has none', () => {
+    expect(ticketGap(LISTENER_ANSWER)).toBeUndefined()
+    expect(ticketGap(CLAIMED)).toBeUndefined()
+    expect(ticketGap('call open first')).toBe('no script, sha256, path, run line')
+    expect(ticketGap(CLAIMED.replace(' --board the-lair', ''))).toBe('run line has no board')
+    expect(ticketGap(CLAIMED.replace(' --listen', ''))).toBe('run line has no listen flag')
+    expect(ticketGap(CLAIMED.replace(' --claim 98dea3.Oyho_tide-table', ''))).toBe('run line has 0 claim or ticket flags')
+    expect(ticketGap(`${CLAIMED.split('\n').slice(0, 4).join('\n')} --ticket eyJ.sig`)).toBe('run line has 2 claim or ticket flags')
+  })
+
+  test('a record keeps line keys and redacts claims, tickets and lane handles', () => {
+    const d = listenerDiagnostic({ version: '0.3.2', board: 'the-lair', lane: true, ack: true, isError: false, text: `lane ${LANE}\n${CLAIMED.replace('sha256', 'shaXXX')}`, at: new Date('2026-12-16T10:00:00Z') })
+    expect(d).toMatchObject({ lane: true, ack: true, gap: 'no sha256 line', lines: 6, keys: ['lane', 'script', 'shaXXX', 'path', 'run', 'then'] })
+    const json = JSON.stringify(d)
+    expect(json).not.toContain(LANE.split('.')[0])
+    expect(json).not.toContain('Oyho_tide-table')
+    expect(d.head[0]).toBe('lane [token]')
+  })
+
+  test('a claim or ticket is redacted whatever its length, and a handle with several dots whole', () => {
+    expect(redactTokens('run node x --claim 98dea3.Oyho --ack send-1')).toBe('run node x --claim [token] --ack send-1')
+    expect(redactTokens("run node x --ticket='short.sig'")).toBe('run node x --ticket=[token]')
+    expect(redactTokens(`lane ${'h'.repeat(40)}.ab.cd`)).toBe('lane [token]')
+  })
+
+  test('retries of one failure on one day share a report key, and another day or shape does not', () => {
+    const at = (iso: string, text = 'call open first') => listenerDiagnostic({ version: '0.3.2', lane: false, ack: false, isError: false, text, at: new Date(iso) })
+    expect(diagnosticKey(at('2026-12-16T01:00:00Z'))).toBe(diagnosticKey(at('2026-12-16T23:00:00Z')))
+    expect(diagnosticKey(at('2026-12-17T01:00:00Z'))).not.toBe(diagnosticKey(at('2026-12-16T01:00:00Z')))
+    expect(diagnosticKey(at('2026-12-16T01:00:00Z', CLAIMED.replace(/\nrun .*/, '')))).not.toBe(diagnosticKey(at('2026-12-16T01:00:00Z')))
   })
 })
