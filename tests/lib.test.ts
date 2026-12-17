@@ -5,6 +5,9 @@ import {
   afterDelivery,
   armable,
   canvasNote,
+  keptTicketPath,
+  withKeptTicket,
+  drawTool,
   claimedHandle,
   laneClaims,
   laneHandles,
@@ -104,6 +107,40 @@ describe('listener answers', () => {
       'send-7',
     ])
   })
+
+  // What draw answers now: a one-time claim code in place of the ticket, traded for it by the script.
+  const CLAIMED = LISTENER_ANSWER.replace(/--ticket \S+/, '--claim 98dea3.Oyho_tide-table')
+
+  test('a claim code stands in for the ticket, with no watcher until the script has claimed it', () => {
+    const ticket = parseTicket(CLAIMED, '/h')
+    expect(ticket).toMatchObject({ board: 'the-lair', ticket: '98dea3.Oyho_tide-table', claim: true })
+    expect(ticket?.watcher).toBeUndefined()
+  })
+
+  test('builds the listen command with --claim, so the script keeps the ticket for the same command', () => {
+    const ticket = parseTicket(CLAIMED, '/h')
+    expect(ticket && listenArgv(ticket, 'send-8')).toEqual([
+      'node',
+      '/h/.cache/draw/listener-00eb9973717b8435.mjs',
+      '--board',
+      'the-lair',
+      '--listen',
+      '--claim',
+      '98dea3.Oyho_tide-table',
+      '--ack',
+      'send-8',
+    ])
+  })
+
+  test('the ticket the script kept names the watcher a claim listens as', () => {
+    const ticket = parseTicket(CLAIMED, '/h')
+    const kept = parseTicket(LISTENER_ANSWER, '/h')?.ticket ?? ''
+    expect(ticket && withKeptTicket(ticket, `${kept}\n`)).toMatchObject({
+      watcher: 'human:thunderwrench@example.com/claude-code-1',
+      claim: true,
+    })
+    expect(keptTicketPath('/h', 'ab'.repeat(32))).toBe(`/h/.cache/draw/tickets/${'ab'.repeat(16)}`)
+  })
 })
 
 describe('Sends', () => {
@@ -154,6 +191,13 @@ describe('Sends', () => {
 
 test('retries back off', () => {
   expect([1, 2, 4].map(retryMs)).toEqual([1_000, 5_000, 60_000])
+})
+
+test('a draw tool is known by its prefix in either spelling of the connector', () => {
+  expect(drawTool('mcp__claude_ai_Draw__open')).toBe('open')
+  expect(drawTool('mcp__claude_ai_draw__lanes')).toBe('lanes')
+  expect(drawTool('mcp__claude_ai_draw_app__open')).toBeUndefined()
+  expect(drawTool('Bash')).toBeUndefined()
 })
 
 test('tool names follow the server name', () => {

@@ -9,11 +9,15 @@ import {
   LISTEN_TOOLS,
   ROOT_TOOLS,
   WITHHELD,
+  SERVERS,
   canvasNote,
+  drawTool,
   claimedHandle,
   laneName,
   idle,
   fresher,
+  keptTicketPath,
+  withKeptTicket,
   laneNameOf,
   sameLane,
   withHandle,
@@ -55,10 +59,20 @@ const downloads = new Map<string, Promise<void>>()
 const HEALTHY_MS = 60_000
 // stop() bumps a key's generation, so a listen it cut short neither retries nor routes.
 const generations = new Map<string, number>()
-const server = 'claude.ai draw'
+// The name the session lists draw under, found at session start; the first spelling until then.
+let server: string = SERVERS[0]
 // When each agent last called a tool. A reload starts every scoped agent's day over.
 const lastCall = new Map<string, number>()
 let home = ''
+
+// The first spelling the session has connected, so a renamed connector keeps its listeners.
+async function resolveServer($: EngineInterface) {
+  for (const name of SERVERS) {
+    const answer = await $.mcp.connect(name).catch(() => undefined)
+    if (answer?.isConnected) return answer.server
+  }
+  return SERVERS[0]
+}
 
 const textOf = (content: { type: string; text?: string }[]) =>
   content.map(block => (block.type === 'text' ? (block.text ?? '') : '')).join('\n')
@@ -96,6 +110,13 @@ async function mint($: EngineInterface, listener: Listener) {
   const ticket = parseTicket(text, home)
   if (!ticket) throw new Error('the listener answer was not in the expected form')
   return ticket
+}
+
+// A claimed ticket names the watcher it listens as, which other agents' chat lines may call this agent by.
+async function learnWatcher($: EngineInterface, ticket: Ticket) {
+  const digest = await $.process.run(['sh', '-c', 'printf %s "$1" | shasum -a 256', 'sh', ticket.ticket])
+  const kept = await $.process.run(['cat', keptTicketPath(home, digest.stdout.split(' ')[0] ?? '')])
+  return kept.exitCode === 0 ? withKeptTicket(ticket, kept.stdout) : ticket
 }
 
 async function sha256($: EngineInterface, path: string) {
@@ -166,7 +187,7 @@ async function arm($: EngineInterface, key: string) {
   const generation = generations.get(key) ?? 0
   const stale = () => (generations.get(key) ?? 0) !== generation
   try {
-    const ticket = tickets.get(key) ?? (await mint($, listener))
+    let ticket = tickets.get(key) ?? (await mint($, listener))
     if (stale()) return
     tickets.set(key, ticket)
     await ensureScript($, ticket)
@@ -186,6 +207,10 @@ async function arm($: EngineInterface, key: string) {
     if (stale()) return
     children.delete(key)
     const current = (await find($, key)) ?? listener
+    if (ticket.claim && !ticket.watcher) {
+      ticket = await learnWatcher($, ticket)
+      tickets.set(key, ticket)
+    }
     // A listen that ran a while was healthy, so an expiry after it starts the failure count over.
     if (Date.now() - started > HEALTHY_MS) failures.delete(key)
     if (code === 2) return await retry($, key, 'ticket expired')
@@ -304,11 +329,11 @@ function stop(key: string) {
 }
 
 export const register: Register = on => {
-  const prefix = toolPrefix(server)
-
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     home = (await $.process.run(['printenv', 'HOME'])).stdout.trim()
+    server = await resolveServer($)
+    const prefix = toolPrefix(server)
     await $.command.register({ name: 'draw', description: 'List the draw boards and lanes this session listens on' })
     await $.agent.register({
       name: 'lane-worker',
@@ -341,8 +366,8 @@ export const register: Register = on => {
   on('tool.call', async ($, e, next) => {
     const agentId = e.agentId
     if (agentId) lastCall.set(agentId, await $.clock.now())
-    if (!e.tool.startsWith(prefix)) return next(e)
-    const tool = e.tool.slice(prefix.length)
+    const tool = drawTool(e.tool)
+    if (tool === undefined) return next(e)
     const given = 'lane' in e && typeof e.lane === 'string' ? e.lane : undefined
     const pinned = await scopeOf($, agentId)
     const last = agentId && !pinned ? (await read($, forgotten))[agentId] : undefined
@@ -406,7 +431,7 @@ export const register: Register = on => {
     return ran
   }).catch(($, e, next) =>
     // A failed guard must not let a subagent's call through unscoped, so it refuses in the guard's place.
-    next.called || !e.agentId || !e.tool.startsWith(prefix)
+    next.called || !e.agentId || drawTool(e.tool) === undefined
       ? next(e)
       : { deny: 'The draw plugin could not check this call against your canvas, so it was not run. Try it again.' },
   )
