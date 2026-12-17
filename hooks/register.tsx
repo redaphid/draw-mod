@@ -26,6 +26,14 @@ import {
   afterDelivery,
   armable,
   describe,
+  diagnosticKey,
+  diagnosticReport,
+  listenerDiagnostic,
+  ticketGap,
+  LISTENER_ERRORS,
+  LISTENER_REPORTED,
+  stateOf,
+  tally,
   laneClaims,
   laneHandles,
   openedBoard,
@@ -64,6 +72,8 @@ let server: string = SERVERS[0]
 // When each agent last called a tool. A reload starts every scoped agent's day over.
 const lastCall = new Map<string, number>()
 let home = ''
+// The version this plugin's manifest states, read at session start.
+let version = ''
 
 // The first spelling the session has connected, so a renamed connector keeps its listeners.
 async function resolveServer($: EngineInterface) {
@@ -74,26 +84,29 @@ async function resolveServer($: EngineInterface) {
   return SERVERS[0]
 }
 
+async function manifestVersion($: EngineInterface) {
+  const manifest = await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`).catch(() => '{}')
+  const stated = (JSON.parse(manifest) as { version?: unknown }).version
+  return typeof stated === 'string' ? stated : 'unknown'
+}
+
 const textOf = (content: { type: string; text?: string }[]) =>
   content.map(block => (block.type === 'text' ? (block.text ?? '') : '')).join('\n')
 
 async function save($: EngineInterface, listener: Listener) {
   await update($, listeners, list => upsert(list, listener))
-  await refresh($)
 }
 
 // Changes only the given fields of the stored record, so what a concurrent `track` wrote survives, and
 // nothing once `stale` says a newer arm or `open` has taken the key over.
 async function patch($: EngineInterface, key: string, change: Partial<Listener>, stale: () => boolean) {
   await update($, listeners, list => (stale() ? list : list.map(l => (l.key === key ? { ...l, ...change } : l))))
-  await refresh($)
 }
 
-async function refresh($: EngineInterface) {
-  const all = await read($, listeners)
-  const live = all.filter(l => l.status === 'listening').length
-  $.ui.status(all.length === 0 ? undefined : `listening ${live}/${all.length}`)
-}
+// A purple ramp across the status line, one shade per character.
+const RAMP = [[0xd4, 0x9b], [0xb8, 0x7c], [0xff, 0xe8]] as const
+const hue = (t: number) =>
+  '#' + RAMP.map(([from, to]) => Math.round(from + (to - from) * t).toString(16).padStart(2, '0')).join('')
 
 async function find($: EngineInterface, key: string) {
   return (await read($, listeners)).find(l => l.key === key)
@@ -106,10 +119,29 @@ async function mint($: EngineInterface, listener: Listener) {
   }
   const answer = await $.mcp.call(server, 'listener', args)
   const text = textOf(answer.content)
-  if (answer.isError) throw new Error(text.split('\n')[0] || 'listener refused')
-  const ticket = parseTicket(text, home)
-  if (!ticket) throw new Error('the listener answer was not in the expected form')
-  return ticket
+  const ticket = answer.isError ? undefined : parseTicket(text, home)
+  if (ticket) return ticket
+  const failed = { version, board: listener.board, lane: Boolean(listener.lane), ack: Boolean(listener.lastSent), isError: Boolean(answer.isError), text, at: new Date() }
+  void diagnose($, failed).catch(error => log($, error))
+  const where = `details in ~/${LISTENER_ERRORS}`
+  if (answer.isError) throw new Error(`${text.split('\n')[0] || 'listener refused'}; ${where}`)
+  throw new Error(`the listener answer was not in the expected form (${ticketGap(text) ?? 'unknown'}); ${where}`)
+}
+
+// Appends a line to a file under $HOME, keeping it to its last $4 lines once it passes $3.
+const APPEND = 'mkdir -p "${1%/*}" && printf "%s\\n" "$2" >> "$1" && if [ "$(wc -l < "$1")" -gt "$3" ]; then tail -n "$4" "$1" > "$1.tmp" && mv -f "$1.tmp" "$1"; fi'
+
+// Keeps a redacted record of a listener answer that held no ticket, and files it through feedback the first time its
+// shape is seen that day, so the failing shape can be found.
+async function diagnose($: EngineInterface, failed: Parameters<typeof listenerDiagnostic>[0]) {
+  const d = listenerDiagnostic(failed)
+  await $.process.run(['sh', '-c', APPEND, 'sh', `${home}/${LISTENER_ERRORS}`, JSON.stringify(d), '400', '200'])
+  const key = diagnosticKey(d)
+  const reported = `${home}/${LISTENER_REPORTED}`
+  const seen = await $.process.run(['grep', '-qxF', '--', key, reported])
+  if (seen.exitCode === 0) return
+  await $.process.run(['sh', '-c', APPEND, 'sh', reported, key, '200', '100'])
+  await $.mcp.call(server, 'feedback', { kind: 'bug', text: diagnosticReport(d), ...(d.board ? { board: d.board } : {}) })
 }
 
 // A claimed ticket names the watcher it listens as, which other agents' chat lines may call this agent by.
@@ -222,7 +254,6 @@ async function arm($: EngineInterface, key: string) {
       log($, `${send.sent}: another agent's chat line to no one in particular, acked without waking the agent`)
       if (stale()) return
       await update($, listeners, list => afterDelivery(list, key, send, current.owner))
-      await refresh($)
       return void arm($, key)
     }
     let threw = false
@@ -234,7 +265,6 @@ async function arm($: EngineInterface, key: string) {
     })
     if (stale()) return
     await update($, listeners, list => afterDelivery(list, key, send, owner))
-    await refresh($)
     // Nothing woke an agent whose turn end would re-arm the lane, so the backoff does.
     if (threw) await retry($, key, `could not hand over ${send.sent}`)
   } catch (error) {
@@ -333,6 +363,7 @@ export const register: Register = on => {
     const started = await next(e)
     home = (await $.process.run(['printenv', 'HOME'])).stdout.trim()
     server = await resolveServer($)
+    version = await manifestVersion($)
     const prefix = toolPrefix(server)
     await $.command.register({ name: 'draw', description: 'List the draw boards and lanes this session listens on' })
     await $.agent.register({
@@ -345,6 +376,22 @@ export const register: Register = on => {
     await update($, listeners, upgrade)
     for (const listener of await read($, listeners)) void arm($, listener.key)
     return started
+  })
+
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const all = await read($, listeners)
+    if (e.props.hasSurvey || all.length === 0) return next(e)
+    const { Text } = $.ui.resolve(e)
+    const parts = tally(all.map(stateOf)).map(({ state, count }) => ({ text: `${count} ${state}`, warn: state === 'failing' }))
+    const spans = [{ text: '∞ ', warn: false }, ...parts.flatMap((p, i) => (i ? [{ text: ' · ', warn: false }, p] : [p]))]
+    const letters = spans.flatMap(s => [...s.text].map(letter => ({ letter, warn: s.warn })))
+    return (
+      <Text>
+        {letters.map(({ letter, warn }, i) => (
+          <Text color={warn ? 'warning' : hue(i / (letters.length - 1))}>{letter}</Text>
+        ))}
+      </Text>
+    )
   })
 
   on('command.run', { command: 'draw' }, async $ => ({ text: describe(await read($, listeners)) }))
@@ -414,7 +461,7 @@ export const register: Register = on => {
       const listener = await find($, key)
       if (listener && (failures.get(key) ?? 0) < MAX_FAILURES)
         return {
-          deny: `The draw plugin already listens here for you (${listener.status}). End your turn when your work is done: each Send reaches you as a message. Do not run listener or wait_for_send.`,
+          deny: `The draw plugin already listens here for you (${stateOf(listener)}). End your turn when your work is done: each Send reaches you as a message. Do not run listener or wait_for_send.`,
         }
       return next(call)
     }

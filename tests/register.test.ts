@@ -35,6 +35,9 @@ function world(on: On) {
   const state = {
     agents: [] as string[],
     mintFails: false,
+    listenerText: undefined as string | undefined,
+    feedback: [] as Record<string, unknown>[],
+    reported: new Set<string>(),
     listenerCalls: [] as Record<string, unknown>[],
     listens: [] as Listen[],
     runs: [] as (readonly string[])[],
@@ -88,6 +91,7 @@ function world(on: On) {
     if (hold) await hold
     return next(e)
   })
+  on('fs.read', (_$, e) => ({ value: e.path.endsWith('/.claude-plugin/plugin.json') ? JSON.stringify({ name: 'draw', version: '0.3.2' }) : '' }))
   on('mcp.connect', (_$, e) =>
     e.server === state.connector
       ? { value: { isConnected: true as const, server: state.connector } }
@@ -95,17 +99,20 @@ function world(on: On) {
   )
   on('mcp.call', async (_$, e) => {
     expect(e.server).toBe(state.connector)
+    if (e.tool === 'feedback') return (state.feedback.push({ ...e.args }), { value: { content: [{ type: 'text', text: 'filed' }], isError: false } })
     if (e.tool === 'lanes') state.claims.push({ ...e.args })
     if (e.tool === 'lanes') return { value: { content: [{ type: 'text', text: JSON.stringify({ lane: state.claimable }) }], isError: false } }
     state.listenerCalls.push({ ...e.args })
     if (state.mintGate) await state.mintGate
     if (state.mintFails) return { value: { content: [{ type: 'text', text: 'board unreachable' }], isError: true } }
-    const text = state.answerReplace ? answer('the-lair').replace(...state.answerReplace) : answer('the-lair')
+    const text = state.listenerText ?? (state.answerReplace ? answer('the-lair').replace(...state.answerReplace) : answer('the-lair'))
     return { value: { content: [{ type: 'text', text }], isError: false } }
   })
   on('process.run', (_$, e) => {
     state.runs.push(e.argv)
     const [command] = e.argv
+    if (command === 'grep') return { value: { exitCode: state.reported.has(e.argv[3] ?? '') ? 0 : 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    if (command === 'sh' && e.argv[4]?.endsWith('.reported')) state.reported.add(e.argv[5] ?? '')
     const stdout = command === 'printenv' ? '/home/lair\n' : command === 'shasum' ? `${SHA}  file\n` : ''
     return { value: { exitCode: command === 'test' ? 1 : 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -727,6 +734,130 @@ const agentLine = (text: string) =>
   `chat on frame talk "talk" from Stopwatch Heron:\n${text}\n\nAn agent said this. Answer with say({ text, frame: "talk" }) only if it asks you something; your answer wakes it.`
 const chat = (sent: string, note: string, to: string | null = null, by = 'human:hypnodroid@…/stopwatch') =>
   `${JSON.stringify({ sent, board: 'the-lair', by, to, note, scope: 'chat', mine: true })}\n`
+
+describe('the listening line', () => {
+  const band = ($: Engine, hasSurvey = false) =>
+    $.ui.mount({
+      plugin: 'draw',
+      surface: 'terminal',
+      component: 'AbovePrompt',
+      props: { hasSurvey, isCollapsed: false, isWorking: false, maxRows: 4, bodyColumns: 120, scroll: { offset: 0, bodyRows: 1 }, view: {} },
+      viewport: { columns: 120, rows: 4 },
+    })
+  const letters = async (ui: Awaited<ReturnType<typeof band>>) => (await ui.findAll({ type: 'Text' })).filter(t => t.text.length === 1)
+  const hex = (color: unknown) => /^#[0-9a-f]{6}$/.test(String(color))
+
+  test('gives each character its own purple and counts the listening main session', async ($, on) => {
+    const { clock } = world(on)
+    await $.session.start({ cwd: '/', surface: null, isInteractive: true })
+    await $.tool.call({ tool: 'mcp__claude_ai_draw__open', boardName: 'the-lair' })
+    await $.turn.complete(turnEnd())
+    await clock.settle()
+    const ui = await band($)
+    const shown = await letters(ui)
+    expect(shown.map(l => l.text).join('')).toBe('∞ 1 listening')
+    expect(new Set(shown.map(l => l.props.color)).size).toBe(shown.length)
+    expect(shown.every(l => hex(l.props.color))).toBe(true)
+    await ui.unmount()
+  })
+
+  test('reads a lane whose agent is mid-turn as working, and /draw says what working promises', async ($, on) => {
+    const { clock, state } = world(on)
+    state.agents = ['w1']
+    await $.session.start({ cwd: '/', surface: null, isInteractive: true })
+    await $.tool.call({ tool: 'mcp__claude_ai_draw__open', boardName: 'the-lair' })
+    await $.turn.complete(turnEnd())
+    await $.tool.call({ tool: 'mcp__claude_ai_draw__draw', lane: handle('the-lair', 'quill', 1), agentId: 'w1' })
+    await clock.advance(1_000)
+    const ui = await band($)
+    const shown = await letters(ui)
+    expect(shown.map(l => l.text).join('')).toBe('∞ 1 listening · 1 working')
+    expect(shown.some(l => l.props.color === 'warning')).toBe(false)
+    expect((await $.command.run(LIST)).text).toContain("working: listens again when its agent's turn ends")
+    await ui.unmount()
+  })
+
+  test('shows a listener whose listen failed as retrying', async ($, on) => {
+    const { clock, state } = world(on)
+    state.agents = ['c2']
+    await $.session.start({ cwd: '/', surface: null, isInteractive: true })
+    await $.tool.call({ tool: 'mcp__claude_ai_draw__draw', lane: handle('the-lair', 'cerulean', 1), agentId: 'c2' })
+    await $.turn.complete(turnEnd('c2'))
+    await clock.settle()
+    state.listens[0]?.end('', 1)
+    await clock.settle()
+    const ui = await band($)
+    expect((await letters(ui)).map(l => l.text).join('')).toBe('∞ 1 retrying')
+    await ui.unmount()
+  })
+
+  test('turns the failing count to the warning colour', async ($, on) => {
+    const { clock, state } = world(on)
+    state.agents = ['f2']
+    state.mintFails = true
+    await $.session.start({ cwd: '/', surface: null, isInteractive: true })
+    await $.tool.call({ tool: 'mcp__claude_ai_draw__draw', lane: handle('valley-of-the-sun', 'ash', 1), agentId: 'f2' })
+    await $.turn.complete(turnEnd('f2'))
+    await clock.advance(10 * 60_000)
+    const ui = await band($)
+    const shown = await letters(ui)
+    expect(shown.map(l => l.text).join('')).toBe('∞ 1 failing')
+    expect(shown.slice(2).every(l => l.props.color === 'warning')).toBe(true)
+    expect(shown.slice(0, 2).every(l => hex(l.props.color))).toBe(true)
+    await ui.unmount()
+    await clock.settle()
+  })
+
+  test('stays away with no listeners, and while a survey holds the band', async ($, on) => {
+    const { clock } = world(on)
+    await $.session.start({ cwd: '/', surface: null, isInteractive: true })
+    const empty = await band($)
+    expect(await empty.find({ text: /∞/ })).toBeUndefined()
+    await empty.unmount()
+    await $.tool.call({ tool: 'mcp__claude_ai_draw__open', boardName: 'the-lair' })
+    await $.turn.complete(turnEnd())
+    await clock.settle()
+    const surveyed = await band($, true)
+    expect(await surveyed.find({ text: /∞/ })).toBeUndefined()
+    await surveyed.unmount()
+  })
+})
+
+describe('a listener answer with no ticket', () => {
+  test('names what it lacks, keeps a redacted record and files it through feedback once', async ($, on) => {
+    const { clock, state } = world(on)
+    state.agents = ['d1']
+    const lane = handle('valley-of-the-sun', 'dusk', 1)
+    state.listenerText = `on board valley-of-the-sun\nscript https://draw.hypnodroid.com/api/listener.mjs?t=${'s'.repeat(40)}\nsha256 ${SHA}\npath $HOME/.cache/draw/l.mjs`
+    await $.session.start({ cwd: '/', surface: null, isInteractive: true })
+    await $.tool.call({ tool: 'mcp__claude_ai_draw__draw', lane, agentId: 'd1' })
+    await $.turn.complete(turnEnd('d1'))
+    await clock.advance(10 * 60_000)
+    expect((await $.command.run(LIST)).text).toContain('the listener answer was not in the expected form (no run line); details in ~/.cache/draw/listener-errors.jsonl')
+    const records = state.runs.filter(argv => argv[0] === 'sh' && argv[4]?.endsWith('listener-errors.jsonl')).map(argv => argv[5] ?? '')
+    expect(records.length).toBeGreaterThan(1)
+    expect(records.join('')).not.toContain('s'.repeat(32))
+    expect(records.join('')).not.toContain(lane.split('.')[0])
+    expect(JSON.parse(records[0] ?? '{}')).toMatchObject({ lane: true, ack: false, isError: false, gap: 'no run line', keys: ['on', 'script', 'sha256', 'path'] })
+    expect(state.feedback).toHaveLength(1)
+    expect(state.feedback[0]).toMatchObject({ kind: 'bug', board: 'valley-of-the-sun' })
+    expect(String(state.feedback[0]?.text)).toContain('draw plugin 0.3.2: the listener tool answered with no ticket (no run line)')
+    await clock.settle()
+  })
+
+  test('a refusal keeps the server\'s reason and points at the record', async ($, on) => {
+    const { clock, state } = world(on)
+    state.agents = ['d2']
+    state.mintFails = true
+    await $.session.start({ cwd: '/', surface: null, isInteractive: true })
+    await $.tool.call({ tool: 'mcp__claude_ai_draw__draw', lane: handle('the-lair', 'ember', 1), agentId: 'd2' })
+    await $.turn.complete(turnEnd('d2'))
+    await clock.advance(2_000)
+    expect((await $.command.run(LIST)).text).toContain('board unreachable; details in ~/.cache/draw/listener-errors.jsonl')
+    expect(String(state.feedback[0]?.text)).toContain('the listener tool refused')
+    await clock.settle()
+  })
+})
 
 describe('chat lines that are not for this agent', () => {
   const listenMain = async ($: Engine, clock: { settle: () => Promise<void> }, name?: string) => {
